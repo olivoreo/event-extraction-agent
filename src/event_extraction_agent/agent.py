@@ -165,6 +165,11 @@ _EXPLICIT_END_TIME_WORDS = re.compile(
     r"\b(?:до|по|окончание|завершение|финал|итоги|результаты)\b",
     re.IGNORECASE | re.UNICODE,
 )
+_FUTURE_YEAR_WORDS = re.compile(
+    r"\b(?:в\s+следующ(?:ем|им)\s+году|следующего\s+года|в\s+будущем\s+году|на\s+следующий\s+год|next\s+year)\b",
+    re.IGNORECASE | re.UNICODE,
+)
+_MAX_ONGOING_RANGE_REPAIR_DAYS = 180
 _EMBEDDED_URL_PATTERN = re.compile(r"https?://[^\s<>\"'()\[\]{}]+", re.IGNORECASE)
 _SEMANTIC_DUPLICATE_MAX_DESCRIPTION_CHARS = 3000
 _SEMANTIC_DUPLICATE_MAX_RAW_TEXT_CHARS = 6000
@@ -977,6 +982,7 @@ def _repair_event_payload(
     _repair_application_dates(copied, raw_text=raw_text, published_at=published_at)
     _drop_inferred_duration_end_at(copied, raw_text=raw_text)
     _repair_explicit_date_range_end_at(copied, raw_text=raw_text)
+    _repair_over_shifted_ongoing_range(copied, raw_text=raw_text, published_at=published_at)
     _coerce_prompt_enum(copied, "attendance_type", ATTENDANCE_TYPE_VALUES)
     if copied.get("attendance_type") == "unknown":
         copied["attendance_type"] = "OfflineEventAttendanceMode"
@@ -1029,6 +1035,53 @@ def _repair_explicit_date_range_end_at(payload: dict[str, Any], raw_text: str) -
     if end_date is None:
         return
     payload["end_at"] = datetime.combine(end_date, time.min).isoformat()
+
+
+def _repair_over_shifted_ongoing_range(
+    payload: dict[str, Any],
+    raw_text: str,
+    published_at: str | None,
+) -> None:
+    """Undo a +1 year shift only for multi-day ranges that clearly cover published_at."""
+    published_date = _published_date(published_at)
+    if published_date is None:
+        return
+    start_at = _parse_datetime_value(payload.get("start_at"))
+    end_at = _parse_datetime_value(payload.get("end_at"))
+    if start_at is None or end_at is None:
+        return
+    span_days = (end_at.date() - start_at.date()).days
+    if span_days <= 0 or span_days > _MAX_ONGOING_RANGE_REPAIR_DAYS:
+        return
+    if start_at.date() <= published_date:
+        return
+
+    prev_start = _shift_datetime_year(start_at, -1)
+    prev_end = _shift_datetime_year(end_at, -1)
+    if prev_start is None or prev_end is None:
+        return
+    if not (prev_start.date() < published_date <= prev_end.date()):
+        return
+
+    text_without_urls = _text_without_embedded_urls(raw_text)
+    if _FUTURE_YEAR_WORDS.search(text_without_urls):
+        return
+    if _text_mentions_any_year(text_without_urls, {start_at.year, end_at.year}):
+        return
+
+    payload["start_at"] = prev_start.isoformat()
+    payload["end_at"] = prev_end.isoformat()
+
+
+def _shift_datetime_year(value: datetime, delta_years: int) -> datetime | None:
+    try:
+        return value.replace(year=value.year + delta_years)
+    except ValueError:
+        return None
+
+
+def _text_mentions_any_year(raw_text: str, years: set[int]) -> bool:
+    return any(re.search(rf"(?<!\d){year}(?!\d)", raw_text) for year in years)
 
 
 def _explicit_range_end_date(raw_text: str, start_date: date) -> date | None:
@@ -1114,6 +1167,27 @@ def _extract_start_at(raw_text: str, published_at: str | None) -> str | None:
             month=_MONTHS[match.group("month").lower()],
             hour=int(match.group("hour")),
             minute=int(match.group("minute")),
+            published_at=published_at,
+        )
+
+    match = _DATE_FROM_TO_RANGE_PATTERN.search(raw_text)
+    if match is not None:
+        month_name = match.group("start_month") or match.group("end_month")
+        return _build_start_at(
+            day=int(match.group("start_day")),
+            month=_MONTHS[month_name.lower()],
+            hour=0,
+            minute=0,
+            published_at=published_at,
+        )
+
+    match = _DATE_RANGE_PATTERN.search(raw_text)
+    if match is not None:
+        return _build_start_at(
+            day=int(match.group("start_day")),
+            month=_MONTHS[match.group("month").lower()],
+            hour=0,
+            minute=0,
             published_at=published_at,
         )
 

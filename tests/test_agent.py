@@ -2285,6 +2285,242 @@ def test_extract_incremental_can_keep_cached_llm_errors():
     assert result.outcomes[0].status == ExtractionStatus.LLM_ERROR
 
 
+def test_system_prompt_keeps_current_year_for_ongoing_date_range():
+    assert "уже идёт на момент published_at" in SYSTEM_PROMPT
+
+
+def test_extract_repairs_over_shifted_ongoing_range_in_same_month():
+    client = FakeLLMClient(
+        json.dumps(
+            {
+                "is_event": True,
+                "skip_reason": None,
+                "event": {
+                    **_event_payload(start_at="2027-12-01T00:00:00", title="Выставка «В ожидании чуда»"),
+                    "end_at": "2027-12-25T00:00:00",
+                    "event_type": "ExhibitionEvent",
+                },
+            },
+            ensure_ascii=False,
+        )
+    )
+
+    outcome = ExtractionAgent(llm_client=client).extract(
+        SourcePost(
+            text="Выставка «В ожидании чуда» работает с 1 по 25 декабря. Регистрация: https://forms.example/2027/reg",
+            published_at="2026-12-02T13:25:06+00:00",
+        )
+    )
+
+    assert outcome.status == ExtractionStatus.EXTRACTED
+    assert outcome.event is not None
+    assert outcome.event.start_at.isoformat() == "2026-12-01T00:00:00"
+    assert outcome.event.end_at is not None
+    assert outcome.event.end_at.isoformat() == "2026-12-25T00:00:00"
+
+
+def test_extract_repairs_fallback_parsed_ongoing_range_in_same_month():
+    client = FakeLLMClient(
+        json.dumps(
+            {
+                "is_event": True,
+                "skip_reason": None,
+                "event": {
+                    **_event_payload(start_at=None, title="Выставка «В ожидании чуда»"),
+                    "end_at": None,
+                    "event_type": "ExhibitionEvent",
+                },
+            },
+            ensure_ascii=False,
+        )
+    )
+
+    outcome = ExtractionAgent(llm_client=client).extract(
+        SourcePost(
+            text="Выставка «В ожидании чуда» работает с 1 по 25 декабря.",
+            published_at="2026-12-02T13:25:06+00:00",
+        )
+    )
+
+    assert outcome.status == ExtractionStatus.EXTRACTED
+    assert outcome.event is not None
+    assert outcome.event.start_at.isoformat() == "2026-12-01T00:00:00"
+    assert outcome.event.end_at is not None
+    assert outcome.event.end_at.isoformat() == "2026-12-25T00:00:00"
+
+
+@pytest.mark.parametrize(
+    "published_at",
+    [
+        "2026-12-28T12:00:00+00:00",
+        "2027-01-03T12:00:00+00:00",
+    ],
+)
+def test_extract_repairs_over_shifted_ongoing_range_across_new_year(published_at: str):
+    client = FakeLLMClient(
+        json.dumps(
+            {
+                "is_event": True,
+                "skip_reason": None,
+                "event": {
+                    **_event_payload(start_at="2027-12-25T00:00:00", title="Зимняя ярмарка"),
+                    "end_at": "2028-01-10T00:00:00",
+                },
+            },
+            ensure_ascii=False,
+        )
+    )
+
+    outcome = ExtractionAgent(llm_client=client).extract(
+        SourcePost(
+            text="Зимняя ярмарка работает с 25 декабря по 10 января.",
+            published_at=published_at,
+        )
+    )
+
+    assert outcome.status == ExtractionStatus.EXTRACTED
+    assert outcome.event is not None
+    assert outcome.event.start_at.isoformat() == "2026-12-25T00:00:00"
+    assert outcome.event.end_at is not None
+    assert outcome.event.end_at.isoformat() == "2027-01-10T00:00:00"
+
+
+def test_extract_keeps_future_new_year_range_untouched():
+    client = FakeLLMClient(
+        json.dumps(
+            {
+                "is_event": True,
+                "skip_reason": None,
+                "event": {
+                    **_event_payload(start_at="2027-01-03T00:00:00", title="Новогодняя программа"),
+                    "end_at": "2027-01-08T00:00:00",
+                },
+            },
+            ensure_ascii=False,
+        )
+    )
+
+    outcome = ExtractionAgent(llm_client=client).extract(
+        SourcePost(
+            text="Новогодняя программа пройдёт с 3 по 8 января.",
+            published_at="2026-12-20T12:00:00+00:00",
+        )
+    )
+
+    assert outcome.status == ExtractionStatus.EXTRACTED
+    assert outcome.event is not None
+    assert outcome.event.start_at.isoformat() == "2027-01-03T00:00:00"
+    assert outcome.event.end_at is not None
+    assert outcome.event.end_at.isoformat() == "2027-01-08T00:00:00"
+
+
+@pytest.mark.parametrize(
+    "raw_text",
+    [
+        "Выставка пройдёт с 1 по 25 декабря 2027 года.",
+        "В 2027 году выставка пройдёт с 1 по 25 декабря.",
+        "В следующем году выставка пройдёт с 1 по 25 декабря.",
+    ],
+)
+def test_extract_keeps_explicit_next_year_range_untouched(raw_text: str):
+    client = FakeLLMClient(
+        json.dumps(
+            {
+                "is_event": True,
+                "skip_reason": None,
+                "event": {
+                    **_event_payload(start_at="2027-12-01T00:00:00", title="Выставка"),
+                    "end_at": "2027-12-25T00:00:00",
+                },
+            },
+            ensure_ascii=False,
+        )
+    )
+
+    outcome = ExtractionAgent(llm_client=client).extract(
+        SourcePost(
+            text=raw_text,
+            published_at="2026-12-02T12:00:00+00:00",
+        )
+    )
+
+    assert outcome.status == ExtractionStatus.EXTRACTED
+    assert outcome.event is not None
+    assert outcome.event.start_at.isoformat() == "2027-12-01T00:00:00"
+    assert outcome.event.end_at is not None
+    assert outcome.event.end_at.isoformat() == "2027-12-25T00:00:00"
+
+
+def test_extract_keeps_long_upcoming_year_program_untouched():
+    client = FakeLLMClient(
+        json.dumps(
+            {
+                "is_event": True,
+                "skip_reason": None,
+                "event": {
+                    **_event_payload(start_at="2027-01-10T00:00:00", title="Годовая программа"),
+                    "end_at": "2027-12-15T00:00:00",
+                },
+            },
+            ensure_ascii=False,
+        )
+    )
+
+    outcome = ExtractionAgent(llm_client=client).extract(
+        SourcePost(
+            text="Открыт набор на годовую программу: занятия пройдут с 10 января по 15 декабря.",
+            published_at="2026-12-02T12:00:00+00:00",
+        )
+    )
+
+    assert outcome.status == ExtractionStatus.EXTRACTED
+    assert outcome.event is not None
+    assert outcome.event.start_at.isoformat() == "2027-01-10T00:00:00"
+    assert outcome.event.end_at is not None
+    assert outcome.event.end_at.isoformat() == "2027-12-15T00:00:00"
+
+
+@pytest.mark.parametrize(
+    ("published_at", "start_at", "end_at"),
+    [
+        ("2026-12-02T12:00:00+00:00", "2027-12-01T10:00:00", "2027-12-01T18:00:00"),
+        ("2026-12-02T12:00:00+00:00", "2027-12-02T00:00:00", "2027-12-25T00:00:00"),
+        ("2027-03-01T12:00:00+00:00", "2028-02-29T00:00:00", "2028-03-05T00:00:00"),
+    ],
+)
+def test_extract_keeps_non_ongoing_or_boundary_ranges_untouched(
+    published_at: str,
+    start_at: str,
+    end_at: str,
+):
+    client = FakeLLMClient(
+        json.dumps(
+            {
+                "is_event": True,
+                "skip_reason": None,
+                "event": {
+                    **_event_payload(start_at=start_at, title="Событие"),
+                    "end_at": end_at,
+                },
+            },
+            ensure_ascii=False,
+        )
+    )
+
+    outcome = ExtractionAgent(llm_client=client).extract(
+        SourcePost(
+            text="Анонс события.",
+            published_at=published_at,
+        )
+    )
+
+    assert outcome.status == ExtractionStatus.EXTRACTED
+    assert outcome.event is not None
+    assert outcome.event.start_at.isoformat() == start_at
+    assert outcome.event.end_at is not None
+    assert outcome.event.end_at.isoformat() == end_at
+
+
 def _event_payload(
     start_at: str | None,
     *,
